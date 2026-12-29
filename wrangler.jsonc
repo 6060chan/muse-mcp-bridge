@@ -4,5 +4,6 @@
   "compatibility_date": "2026-11-01",
   // No database_id: wrangler creates the D1 database on first deploy and keeps it linked.
   "d1_databases": [{ "binding": "DB", "database_name": "muse-mcp-bridge","database_id": "ee3e6e0c-cfda-43f1-a781-e2460da513db" }],
-  "vars": { "LEASE_SECONDS": "600" }
+  "vars": { "LEASE_SECONDS": "600", "PENDING_PUBLIC_ENABLED": "true" },
+  "ratelimits": [{ "name": "PENDING_WAKE_LIMITER", "namespace_id": "62123001", "simple": { "limit": 20, "period": 60 } }]
 }

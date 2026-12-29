@@ -179,6 +179,31 @@ const json = (body, status = 200, headers = {}) =>
 const probeJson = (body, status = 200, extra = {}) =>
   json(body, status, { "Cache-Control": "no-store", ...extra });
 
+async function hasClaimableTask(db, recipient) {
+  const t = now();
+  // Same eligibility predicate as claim_task; never claims, writes, or reveals IDs/payload/count.
+  const r = await db.prepare(
+    "SELECT 1 AS found FROM tasks WHERE recipient=? AND (not_before IS NULL OR not_before<=?) AND (status='pending' OR (status='claimed' AND lease_until<?)) LIMIT 1"
+  ).bind(recipient, t, t).first();
+  return !!r;
+}
+
+async function publicWake(request, env) {
+  if (env.PENDING_PUBLIC_ENABLED !== "true") return probeJson({ error: "not found" }, 404);
+  if (request.method !== "GET") return probeJson({ error: "method not allowed" }, 405, { Allow: "GET" });
+  // Opted-in public status only for the existing Muse queue. No recipient input, secrets or task details.
+  // A separate path-wide limiter bounds DB reads per Cloudflare location. Fail closed if unavailable.
+  try {
+    if (!env.PENDING_WAKE_LIMITER || !new Set(parseTokens(env.TOKENS).values()).has("muse"))
+      return probeJson({ error: "temporarily unavailable" }, 503);
+    const { success } = await env.PENDING_WAKE_LIMITER.limit({ key: "muse-public-wake" });
+    if (!success) return probeJson({ error: "rate limited" }, 429, { "Retry-After": "60" });
+    return probeJson({ pending: await hasClaimableTask(env.DB, "muse") });
+  } catch {
+    return probeJson({ error: "temporarily unavailable" }, 503);
+  }
+}
+
 async function pendingProbe(request, env) {
   if (request.method !== "GET") return probeJson({ error: "method not allowed" }, 405, { Allow: "GET" });
   const probeTokens = parseTokens(env.PENDING_PROBE_TOKENS);
@@ -190,12 +215,7 @@ async function pendingProbe(request, env) {
   if (!recipient || mainTokens.has(token) || !new Set(mainTokens.values()).has(recipient))
     return probeJson({ error: "unauthorized" }, 401, { "WWW-Authenticate": "Bearer" });
   try {
-    const t = now();
-    // Same eligibility predicate as claim_task, but never claims, writes, or reveals IDs/payload/count.
-    const r = await env.DB.prepare(
-      "SELECT 1 AS found FROM tasks WHERE recipient=? AND (not_before IS NULL OR not_before<=?) AND (status='pending' OR (status='claimed' AND lease_until<?)) LIMIT 1"
-    ).bind(recipient, t, t).first();
-    return probeJson({ pending: !!r });
+    return probeJson({ pending: await hasClaimableTask(env.DB, recipient) });
   } catch {
     // No fallback to a false empty result on service/DB errors.
     return probeJson({ error: "temporarily unavailable" }, 503);
@@ -206,6 +226,7 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/pending") return pendingProbe(request, env);
+    if (path === "/wake") return publicWake(request, env);
     if (path !== "/mcp") return new Response(null, { status: 404 });
     if (request.method === "GET") return new Response(null, { status: 405 });
     if (request.method === "DELETE") return new Response(null, { status: 204 });
