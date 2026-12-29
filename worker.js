@@ -1,6 +1,7 @@
 // muse-mcp-bridge, Cloudflare Workers + D1 edition.
 // Same tools and behavior as server.py; test_server.py runs against both.
 // Secrets/vars: TOKENS="claude:<token>,muse:<token>", optional LEASE_SECONDS (default 600).
+// Optional separate PENDING_PROBE_TOKENS="muse:<read-only-token>"; never reuse a TOKENS secret.
 
 const MAX_BODY = 256 * 1024;
 
@@ -175,9 +176,36 @@ async function handleRpc(msg, ctx) {
 const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
 
+const probeJson = (body, status = 200, extra = {}) =>
+  json(body, status, { "Cache-Control": "no-store", ...extra });
+
+async function pendingProbe(request, env) {
+  if (request.method !== "GET") return probeJson({ error: "method not allowed" }, 405, { Allow: "GET" });
+  const probeTokens = parseTokens(env.PENDING_PROBE_TOKENS);
+  const mainTokens = parseTokens(env.TOKENS);
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  const recipient = probeTokens.get(token);
+  // Probe identities must be real inbox recipients; never accept a main Inbox token.
+  if (!recipient || mainTokens.has(token) || !new Set(mainTokens.values()).has(recipient))
+    return probeJson({ error: "unauthorized" }, 401, { "WWW-Authenticate": "Bearer" });
+  try {
+    const t = now();
+    // Same eligibility predicate as claim_task, but never claims, writes, or reveals IDs/payload/count.
+    const r = await env.DB.prepare(
+      "SELECT 1 AS found FROM tasks WHERE recipient=? AND (not_before IS NULL OR not_before<=?) AND (status='pending' OR (status='claimed' AND lease_until<?)) LIMIT 1"
+    ).bind(recipient, t, t).first();
+    return probeJson({ pending: !!r });
+  } catch {
+    // No fallback to a false empty result on service/DB errors.
+    return probeJson({ error: "temporarily unavailable" }, 503);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (path === "/pending") return pendingProbe(request, env);
     if (path !== "/mcp") return new Response(null, { status: 404 });
     if (request.method === "GET") return new Response(null, { status: 405 });
     if (request.method === "DELETE") return new Response(null, { status: 204 });
